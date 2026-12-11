@@ -1,0 +1,24 @@
+[
+ {
+  "docstatus": 0,
+  "doctype": "Custom Field",
+  "dt": "Tridasa Opportunity",
+  "fieldname": "tab_call_logs",
+  "fieldtype": "Tab Break",
+  "insert_after": "other_charges_html",
+  "label": "Call Logs",
+  "module": "Runo",
+  "name": "Tridasa Opportunity-tab_call_logs"
+ },
+ {
+  "docstatus": 0,
+  "doctype": "Custom Field",
+  "dt": "Tridasa Opportunity",
+  "fieldname": "call_logs_html",
+  "fieldtype": "HTML",
+  "insert_after": "tab_call_logs",
+  "label": "Call Logs",
+  "module": "Runo",
+  "name": "Tridasa Opportunity-call_logs_html"
+ }
+]

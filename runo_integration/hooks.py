@@ -254,3 +254,17 @@ scheduler_events = {
 # List of apps whose translatable strings should be excluded from this app's translations.
 # ignore_translatable_strings_from = []
 
+
+
+# The deal's "Call Logs" tab (between Other Charges and Receipt Details) and the script that draws it.
+fixtures = [
+    {
+        "dt": "Custom Field",
+        "filters": [["name", "in", [
+            "Tridasa Opportunity-tab_call_logs",
+            "Tridasa Opportunity-call_logs_html",
+        ]]],
+    },
+]
+
+doctype_js = {"Tridasa Opportunity": "public/js/tridasa_opportunity_call_logs.js"}

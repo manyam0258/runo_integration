@@ -16,6 +16,8 @@
   "recording_url",
   "employee",
   "department",
+  "opportunity",
+  "sales_person",
   "column_break_cjcg",
   "customer_name",
   "phone_number",
@@ -89,6 +91,20 @@
    "options": "Department"
   },
   {
+   "fieldname": "opportunity",
+   "fieldtype": "Link",
+   "label": "Opportunity",
+   "options": "Tridasa Opportunity",
+   "search_index": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "sales_person",
+   "fieldtype": "Link",
+   "label": "Sales Person",
+   "options": "User"
+  },
+  {
    "fieldname": "column_break_cjcg",
    "fieldtype": "Column Break"
   },
@@ -129,7 +145,7 @@
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-19 11:27:48.334414",
+ "modified": "2026-12-11 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Runo",
  "name": "Runo Call Log",
