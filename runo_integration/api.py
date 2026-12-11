@@ -109,18 +109,102 @@ def get_ai_summary(call_id):
 
 
 # ---------------------------------------------------------------
+# Opportunity linking
+# ---------------------------------------------------------------
+
+def _last_10_digits(phone):
+    digits = "".join(c for c in str(phone or "") if c.isdigit())
+    return digits[-10:] if len(digits) >= 10 else ""
+
+
+def _find_opportunity_for_phone(phone):
+    """Return (opportunity, sales_person) for the deal whose number matches `phone`, or (None, None).
+
+    Matches the last 10 digits against the deal's phone and alternate phone. An open deal
+    (its Opportunity Stage not `is_closed`) beats a closed one; among equals the most recently
+    modified wins. The sales person is the deal's Sales Team Member, else its Opportunity Owner.
+    """
+    if not frappe.db.exists("DocType", "Tridasa Opportunity"):
+        return None, None
+
+    last_10 = _last_10_digits(phone)
+    if not last_10:
+        return None, None
+
+    if frappe.db.has_column("Tridasa Opportunity", "phone_key"):
+        # tridasa_re stores the last 10 digits of each number in indexed key columns
+        where = "o.phone_key = %(key)s or o.alternate_phone_key = %(key)s"
+        params = {"key": last_10}
+    else:
+        where = "o.phone like %(like)s or o.alternate_phone like %(like)s"
+        params = {"like": f"%{last_10}"}
+
+    rows = frappe.db.sql(
+        f"""
+        select o.name, o.sales_team_member, o.opportunity_owner
+        from `tabTridasa Opportunity` o
+        left join `tabOpportunity Stage` s on s.name = o.stage
+        where {where}
+        order by ifnull(s.is_closed, 0) asc, o.modified desc
+        limit 1
+        """,
+        params,
+        as_dict=True,
+    )
+    if not rows:
+        return None, None
+    row = rows[0]
+    return row.name, (row.sales_team_member or row.opportunity_owner or None)
+
+
+def _opportunity_values(phone):
+    opportunity, sales_person = _find_opportunity_for_phone(phone)
+    return {"opportunity": opportunity, "sales_person": sales_person}
+
+
+# ---------------------------------------------------------------
 # 1) LIVE: webhook for same-day calls
 #    URL: /api/method/runo_integration.api.receive_runo_webhook
+#    Runo times out after 5s, so the request only checks and queues;
+#    the record is written by a background job.
 # ---------------------------------------------------------------
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 def receive_runo_webhook():
     _verify_secret()
-    raw, data = _get_body()
+    _raw, data = _get_body()
 
     call_id = str(data.get("callId") or "")
     if not call_id:
         frappe.throw("callId is required")
+
+    frappe.enqueue(
+        "runo_integration.api._process_runo_webhook",
+        queue="short",
+        data=data,
+        enqueue_after_commit=True,
+    )
+    return {"status": "queued", "call_id": call_id}
+
+
+def _process_runo_webhook(data):
+    """Background job: create or update the Runo Call Log for one webhook payload."""
+    call_id = str((data or {}).get("callId") or "")
+    try:
+        status = _save_webhook_call(call_id, data)
+        frappe.db.commit()
+        return status
+    except Exception:
+        frappe.db.rollback()
+        frappe.log_error(
+            title=f"Runo webhook processing failed: {call_id or 'no callId'}",
+            message=frappe.get_traceback() + "\n\nPayload:\n" + frappe.as_json(data),
+        )
+
+
+def _save_webhook_call(call_id, data):
+    if not call_id:
+        raise ValueError("callId is required")
 
     values = _only_real_fields({
         "caller_id": data.get("callerId"),
@@ -135,6 +219,7 @@ def receive_runo_webhook():
         "recording_url": data.get("recordingUrl") or data.get("recording"),
         "employee": _find_employee(name=data.get("calledBy")),
         "raw_payload": frappe.as_json(data),
+        **_opportunity_values(data.get("phoneNumber")),
     })
 
     existing = _existing_call(call_id)
@@ -142,21 +227,19 @@ def receive_runo_webhook():
         doc = frappe.get_doc("Runo Call Log", existing)
         doc.update(values)              # never touches ai_summary
         doc.save(ignore_permissions=True)
-        status = "updated"
-    else:
-        doc = frappe.get_doc({
-            "doctype": "Runo Call Log",
-            "call_id": call_id,
-            "ai_summary_status": "Pending",
-            **values,
-        })
-        try:
-            doc.insert(ignore_permissions=True)
-            status = "created"
-        except frappe.DuplicateEntryError:   # webhook retry / race with importer
-            status = "duplicate"
+        return "updated"
 
-    return {"status": status}
+    doc = frappe.get_doc({
+        "doctype": "Runo Call Log",
+        "call_id": call_id,
+        "ai_summary_status": "Pending",
+        **values,
+    })
+    try:
+        doc.insert(ignore_permissions=True)
+        return "created"
+    except frappe.DuplicateEntryError:   # webhook retry / race with importer
+        return "duplicate"
 
 
 # ---------------------------------------------------------------
@@ -192,12 +275,18 @@ def sync_runo_calls(target_date=None):
 
             if existing:
                 # already created by the webhook: only fill gaps, don't overwrite
-                if item.get("recordingUrl") and not frappe.db.get_value(
-                    "Runo Call Log", existing, "recording_url"
-                ):
-                    frappe.db.set_value(
-                        "Runo Call Log", existing, "recording_url", item.get("recordingUrl")
-                    )
+                current = frappe.db.get_value(
+                    "Runo Call Log", existing, ["recording_url", "opportunity"], as_dict=True
+                )
+                gaps = {}
+                if item.get("recordingUrl") and not current.recording_url:
+                    gaps["recording_url"] = item.get("recordingUrl")
+                if not current.opportunity:
+                    link = _opportunity_values(item.get("phoneNumber"))
+                    if link["opportunity"]:
+                        gaps.update(link)
+                if gaps:
+                    frappe.db.set_value("Runo Call Log", existing, gaps)
                 continue
 
             values = _only_real_fields({
@@ -212,6 +301,7 @@ def sync_runo_calls(target_date=None):
                 "tag": item.get("tag"),
                 "recording_url": item.get("recordingUrl"),
                 "employee": _find_employee(name=item.get("calledBy")),
+                **_opportunity_values(item.get("phoneNumber")),
             })
 
             try:
@@ -269,3 +359,60 @@ def sync_pending_ai_summaries():
 
         frappe.db.set_value("Runo Call Log", row.name, update, update_modified=False)
         frappe.db.commit()
+
+# ---------------------------------------------------------------
+# 4) Opportunity call logs: backfill + the deal's Call Logs tab
+# ---------------------------------------------------------------
+
+@frappe.whitelist()
+def backfill_opportunity_links(batch_size=200):
+    """Link every existing Runo Call Log without an opportunity to its deal, in batches."""
+    frappe.only_for("System Manager")
+    batch_size = max(1, min(int(batch_size or 200), 2000))
+
+    checked = linked = 0
+    last_name = ""
+    while True:
+        rows = frappe.get_all(
+            "Runo Call Log",
+            filters={
+                "opportunity": ["is", "not set"],
+                "phone_number": ["is", "set"],
+                "name": [">", last_name],
+            },
+            fields=["name", "phone_number"],
+            order_by="name asc",
+            limit=batch_size,
+        )
+        if not rows:
+            break
+
+        for row in rows:
+            checked += 1
+            link = _opportunity_values(row.phone_number)
+            if link["opportunity"]:
+                frappe.db.set_value("Runo Call Log", row.name, link, update_modified=False)
+                linked += 1
+        last_name = rows[-1].name
+        frappe.db.commit()
+
+    return {"checked": checked, "linked": linked}
+
+
+@frappe.whitelist()
+def get_opportunity_call_logs(opportunity):
+    """Every Runo Call Log linked to a Tridasa Opportunity, newest first."""
+    if not opportunity:
+        return []
+    frappe.get_doc("Tridasa Opportunity", opportunity).check_permission("read")
+
+    return frappe.get_all(
+        "Runo Call Log",
+        filters={"opportunity": opportunity},
+        fields=[
+            "name", "call_id", "start_time", "called_by", "sales_person", "call_type",
+            "duration", "phone_number", "tag", "recording_url", "ai_summary", "ai_summary_status",
+        ],
+        order_by="start_time desc",
+        ignore_permissions=True,   # the deal's read permission was checked above
+    )
