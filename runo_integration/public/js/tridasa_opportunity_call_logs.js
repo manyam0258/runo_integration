@@ -2,13 +2,38 @@
 // Tridasa Opportunity by phone number, newest first. The tab and its HTML field are Custom Fields shipped by
 // runo_integration's fixtures; the data comes from `runo_integration.api.get_opportunity_call_logs`.
 // Loaded the first time the tab is opened (and on Refresh), not on every form load.
+// A call's `recording_url` is either real audio (played inline) or, until recordings are stored on AWS S3, a link
+// to the customer's page on Runo's web portal (web.runo.in), which is opened in a new tab -- never fed to <audio>.
 
 (function () {
 	const TAB = "tab_call_logs";
 	const FIELD = "call_logs_html";
 	const METHOD = "runo_integration.api.get_opportunity_call_logs";
 
+	const RUNO_PORTAL_HOST = "web.runo.in";
+
 	const esc = (v) => frappe.utils.escape_html(v == null ? "" : String(v));
+
+	/** The URL when it is http(s), else null -- nothing else goes into an href or src. */
+	function web_url(value) {
+		try {
+			const url = new URL(String(value || "").trim());
+			return url.protocol === "http:" || url.protocol === "https:" ? url : null;
+		} catch (e) {
+			return null;
+		}
+	}
+
+	function recording_block(value) {
+		const url = web_url(value);
+		if (!url) return "";
+		if (url.hostname.toLowerCase() === RUNO_PORTAL_HOST) {
+			return `<a class="btn btn-xs btn-default" style="margin-top:10px" href="${esc(url.href)}"
+				target="_blank" rel="noopener noreferrer">${esc(__("Listen in Runo"))} ↗</a>`;
+		}
+		return `<audio controls preload="none" style="width:100%;max-width:420px;height:36px;margin-top:10px"
+			src="${esc(url.href)}"></audio>`;
+	}
 
 	function format_duration(seconds) {
 		seconds = parseInt(seconds, 10) || 0;
@@ -44,10 +69,7 @@
 		const when = row.start_time ? frappe.datetime.str_to_user(row.start_time) : "—";
 		const link = frappe.utils.get_form_link("Runo Call Log", row.name);
 		const agent = row.called_by || row.sales_person || "—";
-		const audio = row.recording_url
-			? `<audio controls preload="none" style="width:100%;max-width:420px;height:36px;margin-top:10px"
-				src="${esc(row.recording_url)}"></audio>`
-			: "";
+		const recording = recording_block(row.recording_url);
 		const tag = row.tag
 			? `<span class="indicator-pill gray" title="${esc(__("Tag"))}">${esc(row.tag)}</span>`
 			: "";
@@ -64,7 +86,7 @@
 				</div>
 				<a href="${esc(link)}" class="runo-call-open" data-name="${esc(row.name)}">${esc(__("Open Call Log"))} →</a>
 			</div>
-			${audio}
+			${recording}
 			<div style="margin-top:10px">${summary_block(row)}</div>
 		</div>`;
 	}

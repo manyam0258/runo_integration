@@ -1,6 +1,7 @@
 import datetime
 import hmac
 from datetime import timezone
+from urllib.parse import quote, urlparse
 
 import frappe
 import requests
@@ -9,6 +10,10 @@ from frappe.utils.password import get_decrypted_password
 
 RUNO_API_URL = "https://api.runo.in/v1/call/logs"
 RUNO_AI_URL = "https://api.runo.in/v1/call/analysis/result/"
+# Until Runo's recordings land in our own storage (AWS S3), a call's "recording" is a link to
+# the customer's call history on Runo's web portal, built from the payload's customerId.
+RUNO_PORTAL_HOST = "web.runo.in"
+RUNO_CUSTOMER_URL = "https://web.runo.in/customer/details/{}"
 
 LOOKBACK_DAYS = 5     # stop chasing calls older than this
 MAX_ATTEMPTS = 8      # give up after this many tries
@@ -94,6 +99,48 @@ def _only_real_fields(values):
     """Drop keys that aren't fields on the DocType and None values."""
     meta = frappe.get_meta("Runo Call Log")
     return {k: v for k, v in values.items() if v is not None and meta.has_field(k)}
+
+
+def _is_runo_portal_url(url):
+    """True for a link to Runo's web portal (the temporary stand-in), False for a real audio URL."""
+    try:
+        host = (urlparse(str(url or "").strip()).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == RUNO_PORTAL_HOST
+
+
+def _resolve_recording_url(payload):
+    """The recording link for one Runo call payload (webhook or call-logs API item), or None.
+
+    1. A real audio URL (`recordingUrl` / `recording`) wins -- what S3 recordings will send.
+    2. Otherwise the customer's page on Runo's portal, from `customerId` / `customer_id`.
+    3. Otherwise None: Runo sends no customerId for calls that never connected.
+    """
+    payload = payload or {}
+    audio = payload.get("recordingUrl") or payload.get("recording")
+    if isinstance(audio, str) and audio.strip():
+        return audio.strip()
+
+    customer_id = str(payload.get("customerId") or payload.get("customer_id") or "").strip()
+    if customer_id:
+        return RUNO_CUSTOMER_URL.format(quote(customer_id, safe=""))
+    return None
+
+
+def _recording_url_to_store(current, new):
+    """What an UPDATE of an existing call log should write to recording_url, or None to leave it.
+
+    Fills an empty field, and lets a real audio URL replace a temporary Runo portal link.
+    A real audio URL already stored is never replaced, least of all by a portal link.
+    """
+    if not new or new == current:
+        return None
+    if not current:
+        return new
+    if _is_runo_portal_url(current) and not _is_runo_portal_url(new):
+        return new
+    return None
 
 
 def get_ai_summary(call_id):
@@ -215,8 +262,7 @@ def _save_webhook_call(call_id, data):
         "duration": int(data.get("duration") or 0),
         "call_type": data.get("type"),
         "tag": data.get("tag"),
-        # confirm the real key name after you see Runo's actual payload
-        "recording_url": data.get("recordingUrl") or data.get("recording"),
+        "recording_url": _resolve_recording_url(data),
         "employee": _find_employee(name=data.get("calledBy")),
         "raw_payload": frappe.as_json(data),
         **_opportunity_values(data.get("phoneNumber")),
@@ -225,6 +271,9 @@ def _save_webhook_call(call_id, data):
     existing = _existing_call(call_id)
     if existing:
         doc = frappe.get_doc("Runo Call Log", existing)
+        recording_url = _recording_url_to_store(doc.recording_url, values.pop("recording_url", None))
+        if recording_url:
+            values["recording_url"] = recording_url
         doc.update(values)              # never touches ai_summary
         doc.save(ignore_permissions=True)
         return "updated"
@@ -279,8 +328,11 @@ def sync_runo_calls(target_date=None):
                     "Runo Call Log", existing, ["recording_url", "opportunity"], as_dict=True
                 )
                 gaps = {}
-                if item.get("recordingUrl") and not current.recording_url:
-                    gaps["recording_url"] = item.get("recordingUrl")
+                recording_url = _recording_url_to_store(
+                    current.recording_url, _resolve_recording_url(item)
+                )
+                if recording_url:
+                    gaps["recording_url"] = recording_url
                 if not current.opportunity:
                     link = _opportunity_values(item.get("phoneNumber"))
                     if link["opportunity"]:
@@ -299,7 +351,7 @@ def sync_runo_calls(target_date=None):
                 "duration": int(item.get("duration") or 0),
                 "call_type": item.get("type") or "Unknown",
                 "tag": item.get("tag"),
-                "recording_url": item.get("recordingUrl"),
+                "recording_url": _resolve_recording_url(item),
                 "employee": _find_employee(name=item.get("calledBy")),
                 **_opportunity_values(item.get("phoneNumber")),
             })
